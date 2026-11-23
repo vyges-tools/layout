@@ -12,8 +12,10 @@
 //!    edges cancel. A signed sweep per column (per row) yields the union's boundary
 //!    walls as **directed** maximal segments (interior on the left of travel).
 //! 2. Split those segments at every shared vertex and stitch head-to-tail into
-//!    closed rings; at a point-touch junction the sharpest-clockwise turn keeps the
-//!    two rings separate rather than fusing them into a figure-eight.
+//!    closed rings. Each edge's successor is the leftmost turn at its head, chosen among
+//!    all edges leaving that point, so at a point-touch junction the two shapes stay
+//!    separate rings (not a figure-eight) whichever edge a walk starts on, and the output
+//!    is the same on every call.
 //!
 //! Input rectangles may abut or share partial edges but must not overlap in area
 //! (the `boolean_poly` output guarantees this).
@@ -63,6 +65,9 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
             }
         }
     }
+
+    // the walls in a fixed order, so the rings come out the same on every call
+    edges.sort_unstable();
 
     // --- 2. split every segment at all vertices, then stitch ------------------
     // Index every boundary vertex by its supporting line once, so splitting a
@@ -122,11 +127,31 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
         }
     }
 
+    stitch(&units)
+}
+
+/// Stitch directed unit edges (interior on the left) head to tail into closed, simplified rings.
+///
+/// Each edge's successor is chosen at its head alone, among ALL the edges leaving that point:
+/// the leftmost turn. Where two shapes touch at a point (two edges in, two out), the edges in
+/// come from opposite sides, so the leftmost turns pair the two edges of each solid corner: the
+/// pairing is one to one and keeps touching shapes apart (the minimum-coherence reading), and
+/// it does not depend on which edge a walk starts from. Rings are then the cycles of that
+/// pairing, walked in edge order.
+fn stitch(units: &[[(i32, i32); 2]]) -> Vec<Vec<(i32, i32)>> {
     // adjacency: start point -> unit-edge indices
     let mut out_of: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for (i, u) in units.iter().enumerate() {
         out_of.entry(u[0]).or_default().push(i);
     }
+    let next: Vec<Option<usize>> = units
+        .iter()
+        .map(|e| {
+            let din = dir(e[0], e[1]);
+            let cands = out_of.get(&e[1])?;
+            cands.iter().copied().min_by_key(|&c| (turn_rank(din, dir(units[c][0], units[c][1])), c))
+        })
+        .collect();
     let mut used = vec![false; units.len()];
 
     let mut rings: Vec<Vec<(i32, i32)>> = Vec::new();
@@ -138,28 +163,12 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
         let mut ei = start;
         loop {
             used[ei] = true;
-            let e = units[ei];
-            ring.push(e[0]);
-            let din = dir(e[0], e[1]);
-            // pick the sharpest-clockwise unused outgoing edge at e[1]
-            let cands = out_of.get(&e[1]);
-            let mut next: Option<usize> = None;
-            let mut best = 5;
-            if let Some(cands) = cands {
-                for &c in cands {
-                    if used[c] {
-                        continue;
-                    }
-                    let rank = turn_rank(din, dir(units[c][0], units[c][1]));
-                    if rank < best {
-                        best = rank;
-                        next = Some(c);
-                    }
-                }
-            }
-            match next {
-                Some(n) => ei = n,
-                None => break, // ring closes back at `start`
+            ring.push(units[ei][0]);
+            match next[ei] {
+                Some(n) if !used[n] => ei = n,
+                // back at `start` (any other used edge would mean the pairing is not one to one,
+                // which a union boundary does not produce)
+                _ => break,
             }
         }
         if let Some(&first) = ring.first() {
@@ -356,6 +365,67 @@ mod tests {
         for ring in &rings {
             assert_eq!(ring.len(), 5);
             assert!(area2(ring) > 0);
+        }
+        assert_eq!(net_area2(&rings), input_area2(&rects));
+    }
+
+    /// The unit edges of a CCW rectangle, starting at the corner `start` (0..4, counterclockwise
+    /// from the lower left).
+    fn rect_units(x0: i32, y0: i32, x1: i32, y1: i32, start: usize) -> Vec<[(i32, i32); 2]> {
+        let p = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        (0..4).map(|i| [p[(start + i) % 4], p[(start + i + 1) % 4]]).collect()
+    }
+
+    #[test]
+    fn a_ring_started_at_a_point_contact_stays_apart() {
+        // two squares meeting only at (10,10); the walk starts on an edge leaving that point,
+        // first from one square, then from the other
+        let a = rect_units(0, 0, 10, 10, 2);
+        let b = rect_units(10, 10, 20, 20, 0);
+        for units in [[a.clone(), b.clone()].concat(), [b, a].concat()] {
+            let rings = stitch(&units);
+            assert_eq!(rings.len(), 2, "{rings:?}");
+            assert!(rings.iter().all(|r| r.len() == 5), "{rings:?}");
+        }
+    }
+
+    #[test]
+    fn point_contacts_trace_the_same_every_time() {
+        // two stairs touching at one point along a line, and two squares touching at a corner:
+        // the same rings in the same order on every call
+        let rects = [
+            r(0, 0, 30, 15),
+            r(15, 15, 45, 45),
+            r(-30, 15, 0, 30),
+            r(-45, 30, 0, 45),
+            r(-45, 45, -15, 60),
+            r(100, 0, 110, 10),
+            r(110, 10, 120, 20),
+        ];
+        let first = trace_contours(&rects);
+        assert_eq!(first.len(), 4, "{first:?}");
+        for _ in 0..64 {
+            assert_eq!(trace_contours(&rects), first);
+        }
+    }
+
+    #[test]
+    fn a_pocket_touching_the_outside_at_a_point_is_one_ring() {
+        // a 3x3 block of 10-cells without the centre and the top-right cell: the pocket meets the
+        // outside only at (20,20). Minimum coherence keeps ONE ring through that point twice (no
+        // hole), and both visits turn left: each solid corner there stays convex
+        let cells = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2)];
+        let rects: Vec<Rect> = cells.iter().map(|&(x, y)| r(x * 10, y * 10, x * 10 + 10, y * 10 + 10)).collect();
+        let rings = trace_contours(&rects);
+        assert_eq!(rings.len(), 1, "{rings:?}");
+        let ring = &rings[0];
+        let n = ring.len() - 1;
+        let at: Vec<usize> = (0..n).filter(|&i| ring[i] == (20, 20)).collect();
+        assert_eq!(at.len(), 2, "{ring:?}");
+        for i in at {
+            let (p, c, q) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+            let cross = (c.0 - p.0) as i64 * (q.1 - c.1) as i64 - (c.1 - p.1) as i64 * (q.0 - c.0) as i64;
+            assert!(cross > 0, "a left turn at {c:?}: {ring:?}");
         }
         assert_eq!(net_area2(&rings), input_area2(&rects));
     }
