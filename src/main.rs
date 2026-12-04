@@ -87,11 +87,10 @@ fn parse_ld(s: &str) -> Option<(i16, i16)> {
     Some((l.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
-/// The binary allocates through mimalloc, as the reference allocates through the tcmalloc its
-/// Bazel build links (`malloc = @tcmalloc`); see Cargo.toml for the pin.
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// On Linux the whole binary (Rust, C and C++) allocates through TCMalloc, as the reference does: naming
+// the crate links it in place of `malloc` and `operator new`. See Cargo.toml for the pin.
+#[cfg(feature = "tcmalloc")]
+extern crate vyges_tcmalloc_lib;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
