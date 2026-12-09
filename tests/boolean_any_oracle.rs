@@ -5,7 +5,7 @@
 //! 2. Angled input: membership. At sample points off every edge, a point is in the result exactly
 //!    when the operation holds on the inputs' winding numbers there, computed directly from the input
 //!    polygons (a different algorithm: a winding sum per point, no arrangement, no sweep).
-//! 3. Every refusal names a point that lies on two input edges and is off the grid.
+//! 3. Every off-grid refusal names a point that lies on two input edges and is off the grid.
 
 use vyges_layout::boolean::Op;
 use vyges_layout::boolean_any::{boolean_any, boolean_general, Polygon, Pt, Refusal};
@@ -181,6 +181,7 @@ fn angled_membership_matches_winding_sums() {
                         .count();
                     assert!(hits >= 2, "refused point ({x}/{den}, {y}/{den}) is not a crossing");
                 }
+                Err(Refusal::SelfOverlap { .. }) => refused += 1,
                 Err(e) => panic!("{e}"),
             }
         }

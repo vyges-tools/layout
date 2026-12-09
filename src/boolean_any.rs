@@ -8,17 +8,23 @@
 //!    its operand (A or B).
 //! 2. [`split_points`] — where edges meet: crossings, end points on another edge, and the ends of
 //!    collinear overlaps. A crossing that falls off the database grid is **refused** (see below).
-//! 3. [`pieces`] — every edge cut at its split points; equal pieces are one piece, with the net
+//! 3. [`fill_rule_free`] — a polygon that meets itself (other than at the vertex two consecutive
+//!    edges share) is checked on its own: where its winding number is anything but 0 or 1 (a lobe
+//!    wound the other way, or a part covered twice), whether that part is inside depends on a fill
+//!    rule the formats do not fix (the scanline counts the winding sum, another tool any non-zero
+//!    winding), so the boolean is **refused**. A keyhole (cut edges running over each other) and a
+//!    polygon touching itself at a point pass.
+//! 4. [`pieces`] — every edge cut at its split points; equal pieces are one piece, with the net
 //!    count of A and B edges running along it (its multiplicity, in the piece's canonical direction:
 //!    left to right, or upwards when vertical).
-//! 4. [`windings`] — the winding number of A and of B on each side of every piece, from one sweep over
+//! 5. [`windings`] — the winding number of A and of B on each side of every piece, from one sweep over
 //!    x: between two event x values no pieces cross, so they stack in a fixed order and the winding
 //!    above one is the winding below the next.
-//! 5. [`kept_edges`] — a piece is on the result's boundary when the operation holds on one side and
+//! 6. [`kept_edges`] — a piece is on the result's boundary when the operation holds on one side and
 //!    not the other; it is directed with the result on its left.
-//! 6. [`rings`] — kept edges joined head to tail, each taking the leftmost turn at its head, so shapes
+//! 7. [`rings`] — kept edges joined head to tail, each taking the leftmost turn at its head, so shapes
 //!    touching at a corner point stay separate rings.
-//! 7. [`polygons`] — rings sorted into hulls (counter-clockwise) with their holes (clockwise), collinear
+//! 8. [`polygons`] — rings sorted into hulls (counter-clockwise) with their holes (clockwise), collinear
 //!    vertices dropped, each ring starting at its lowest-then-leftmost point.
 //!
 //! A point is inside an operand where that operand's winding number is above zero (each polygon is
@@ -30,7 +36,7 @@
 //! rounded answer. This is decided on every crossing of the inputs, including crossings that would not
 //! appear on the result's outline: a conservative refusal, never a silently different result.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::boolean::Op;
 use crate::geom::Rect;
@@ -53,6 +59,9 @@ pub struct Polygon {
 pub enum Refusal {
     /// Two edges cross at a point off the database grid: `(x / den, y / den)`.
     OffGrid { x: i128, y: i128, den: i128 },
+    /// An input polygon winds `winding` times (not 0 or 1) on one side of its edge through `at`: a
+    /// self-intersecting polygon, whose reading depends on a fill rule.
+    SelfOverlap { at: Pt, winding: i32 },
     /// A coordinate lies beyond the range the exact arithmetic accepts (`vyges_geom::seg::COORD_LIMIT`).
     Range(Pt),
 }
@@ -61,6 +70,9 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::OffGrid { x, y, den } => write!(f, "off-grid intersection at ({x}/{den}, {y}/{den})"),
+            Refusal::SelfOverlap { at, winding } => {
+                write!(f, "self-intersecting polygon (winding {winding} beside ({}, {}))", at.0, at.1)
+            }
             Refusal::Range(p) => write!(f, "coordinate out of range at ({}, {})", p.0, p.1),
         }
     }
@@ -105,7 +117,8 @@ pub fn polygons_of_rects(rects: &[Rect]) -> Vec<Polygon> {
 /// The general any-angle boolean (no rectilinear fast path): the stages in order.
 pub fn boolean_general(a: &[Vec<Pt>], b: &[Vec<Pt>], op: Op) -> Result<Vec<Polygon>, Refusal> {
     let edges = directed_edges(a, b)?;
-    let splits = split_points(&edges)?;
+    let (splits, suspects) = split_points(&edges)?;
+    fill_rule_free(&edges, &suspects)?;
     let pieces = pieces(&edges, splits);
     let w = windings(&pieces);
     let kept = kept_edges(&pieces, &w, op);
@@ -113,12 +126,14 @@ pub fn boolean_general(a: &[Vec<Pt>], b: &[Vec<Pt>], op: Op) -> Result<Vec<Polyg
     Ok(polygons(rings))
 }
 
-/// One input edge, directed so that its own polygon lies on its left; `tag` 0 for A, 1 for B.
+/// One input edge, directed so that its own polygon lies on its left; `tag` 0 for A, 1 for B; `poly`
+/// numbers the input polygon it belongs to.
 #[derive(Debug, Clone, Copy)]
 struct DirEdge {
     p: Pt,
     q: Pt,
     tag: usize,
+    poly: usize,
 }
 
 fn area2(r: &[Pt]) -> i128 {
@@ -133,8 +148,10 @@ fn area2(r: &[Pt]) -> i128 {
 /// Stage 1: the directed edges of both operands, each polygon counted counter-clockwise.
 fn directed_edges(a: &[Vec<Pt>], b: &[Vec<Pt>]) -> Result<Vec<DirEdge>, Refusal> {
     let mut out = Vec::new();
+    let mut n = 0;
     for (tag, polys) in [a, b].into_iter().enumerate() {
         for poly in polys {
+            n += 1;
             let r = open(poly);
             if r.len() < 3 {
                 continue;
@@ -148,15 +165,17 @@ fn directed_edges(a: &[Vec<Pt>], b: &[Vec<Pt>]) -> Result<Vec<DirEdge>, Refusal>
                 if p == q {
                     continue;
                 }
-                out.push(if ccw { DirEdge { p, q, tag } } else { DirEdge { p: q, q: p, tag } });
+                out.push(if ccw { DirEdge { p, q, tag, poly: n } } else { DirEdge { p: q, q: p, tag, poly: n } });
             }
         }
     }
     Ok(out)
 }
 
-/// Stage 2: for each edge, the points where it must be cut (its own ends included).
-fn split_points(edges: &[DirEdge]) -> Result<Vec<Vec<Pt>>, Refusal> {
+/// Stage 2: for each edge, the points where it must be cut (its own ends included); and the polygons
+/// that meet themselves other than at a shared vertex of consecutive edges.
+fn split_points(edges: &[DirEdge]) -> Result<(Vec<Vec<Pt>>, BTreeSet<usize>), Refusal> {
+    let mut suspects = BTreeSet::new();
     let mut splits: Vec<Vec<Pt>> = edges.iter().map(|e| vec![e.p, e.q]).collect();
     let xr = |e: &DirEdge| (e.p.0.min(e.q.0), e.p.0.max(e.q.0));
     let yr = |e: &DirEdge| (e.p.1.min(e.q.1), e.p.1.max(e.q.1));
@@ -173,8 +192,15 @@ fn split_points(edges: &[DirEdge]) -> Result<Vec<Vec<Pt>>, Refusal> {
             if jhi < ylo || jlo > yhi {
                 continue;
             }
-            match seg::intersection((edges[i].p, edges[i].q), (edges[j].p, edges[j].q)) {
+            let c = seg::intersection((edges[i].p, edges[i].q), (edges[j].p, edges[j].q));
+            match c {
                 Crossing::None => {}
+                _ if edges[i].poly == edges[j].poly && !consecutive(&edges[i], &edges[j], &c) => {
+                    suspects.insert(edges[i].poly);
+                }
+                _ => {}
+            }
+            match c {
                 Crossing::Point(p) => match p.on_grid() {
                     Some(g) => {
                         splits[i].push(g);
@@ -186,11 +212,38 @@ fn split_points(edges: &[DirEdge]) -> Result<Vec<Vec<Pt>>, Refusal> {
                     splits[i].extend([lo, hi]);
                     splits[j].extend([lo, hi]);
                 }
+                Crossing::None => {}
             }
         }
         active.push(i);
     }
-    Ok(splits)
+    Ok((splits, suspects))
+}
+
+/// Stage 3: every polygon that meets itself is read on its own, and must wind 0 or 1 times
+/// everywhere (then every fill rule reads it alike).
+fn fill_rule_free(edges: &[DirEdge], suspects: &BTreeSet<usize>) -> Result<(), Refusal> {
+    for &poly in suspects {
+        let own: Vec<DirEdge> = edges.iter().filter(|e| e.poly == poly).map(|e| DirEdge { tag: 0, ..*e }).collect();
+        let (splits, _) = split_points(&own)?;
+        let pcs = pieces(&own, splits);
+        for (pc, w) in pcs.iter().zip(windings(&pcs)) {
+            for side in [w.left[0], w.right[0]] {
+                if !(0..=1).contains(&side) {
+                    return Err(Refusal::SelfOverlap { at: pc.p, winding: side });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when two edges of one polygon meet only at the vertex one ends and the other starts at.
+fn consecutive(a: &DirEdge, b: &DirEdge, c: &Crossing) -> bool {
+    match c {
+        Crossing::Point(p) => p.on_grid().is_some_and(|g| (a.q == b.p && g == a.q) || (b.q == a.p && g == b.q)),
+        _ => false,
+    }
 }
 
 /// A piece of the arrangement, in canonical direction `p -> q` (`p < q` by x, then y), with the net
@@ -543,6 +596,29 @@ mod tests {
         let mut cw = d[0].clone();
         cw.reverse();
         assert_eq!(boolean_any(&s, &[cw], Op::Not).unwrap(), r);
+    }
+
+    /// Rule: a polygon whose own edges cross is refused by name (its clockwise lobe is inside under one
+    /// fill rule and outside under another); one touching itself at a vertex, or a keyhole whose cut
+    /// edges run over each other, is read.
+    #[test]
+    fn self_crossing_polygon_is_refused() {
+        let bow = vec![vec![(10, 5), (9, 5), (9, 2), (8, 1)]];
+        let e = boolean_any(&bow, &[], Op::Or).unwrap_err();
+        assert!(matches!(e, Refusal::SelfOverlap { winding: -1, .. }), "{e:?}");
+        assert!(e.to_string().starts_with("self-intersecting polygon (winding -1 beside"));
+        // no transversal crossing: the boundary passes through its own vertex (6, -3) on the closing
+        // edge, and the lobe beyond it winds the other way
+        let t = vec![vec![(4, -3), (6, -2), (6, -3), (8, -4), (11, -3)]];
+        assert!(matches!(boolean_any(&t, &[], Op::Or).unwrap_err(), Refusal::SelfOverlap { winding: -1, .. }));
+        // a polygon touching itself at one point with both lobes the same way round is read
+        let pinch = vec![vec![(0, 0), (10, 0), (5, 5), (10, 10), (0, 10), (5, 5)]];
+        assert_eq!(boolean_any(&pinch, &[], Op::Or).unwrap().len(), 2);
+        // a square with a diamond hole cut in through a keyhole along y = 10
+        let key = vec![vec![(0, 0), (20, 0), (20, 10), (16, 10), (10, 4), (4, 10), (10, 16), (16, 10), (20, 10), (20, 20), (0, 20)]];
+        let r = boolean_any(&key, &[], Op::Or).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].holes.len(), 1);
     }
 
     /// Rule: shapes meeting at one corner point stay two polygons.
