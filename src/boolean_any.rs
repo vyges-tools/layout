@@ -114,9 +114,39 @@ pub fn polygons_of_rects(rects: &[Rect]) -> Vec<Polygon> {
     polygons(rings)
 }
 
+/// The boolean `a op b` on polygons with holes (as this module returns them: hulls
+/// counter-clockwise, holes clockwise; each ring keeps its role). Rectilinear operands run the
+/// scanline, each polygon tiled as its hull less its holes.
+pub fn boolean_polygons(a: &[Polygon], b: &[Polygon], op: Op) -> Result<Vec<Polygon>, Refusal> {
+    if let (Some(ta), Some(tb)) = (tiles_of(a), tiles_of(b)) {
+        return Ok(polygons_of_rects(&crate::boolean::boolean(&ta, &tb, op)));
+    }
+    let rings = |ps: &[Polygon]| -> Vec<(Vec<Pt>, bool)> {
+        ps.iter().flat_map(|p| std::iter::once((p.hull.clone(), false)).chain(p.holes.iter().map(|h| (h.clone(), true)))).collect()
+    };
+    run(directed_edges(&rings(a), &rings(b))?, op)
+}
+
+/// The tiles (rectangles) of rectilinear polygons with holes, for the scanline's callers; `None` when
+/// a ring has an angled edge.
+pub fn tiles_of(ps: &[Polygon]) -> Option<Vec<Rect>> {
+    let mut out = Vec::new();
+    for p in ps {
+        if !is_rectilinear(std::slice::from_ref(&p.hull)) || !is_rectilinear(&p.holes) {
+            return None;
+        }
+        out.extend(crate::boolean::boolean_poly(std::slice::from_ref(&p.hull), &p.holes, Op::Not));
+    }
+    Some(out)
+}
+
 /// The general any-angle boolean (no rectilinear fast path): the stages in order.
 pub fn boolean_general(a: &[Vec<Pt>], b: &[Vec<Pt>], op: Op) -> Result<Vec<Polygon>, Refusal> {
-    let edges = directed_edges(a, b)?;
+    let plain = |ps: &[Vec<Pt>]| -> Vec<(Vec<Pt>, bool)> { ps.iter().map(|p| (p.clone(), false)).collect() };
+    run(directed_edges(&plain(a), &plain(b))?, op)
+}
+
+fn run(edges: Vec<DirEdge>, op: Op) -> Result<Vec<Polygon>, Refusal> {
     let (splits, suspects) = split_points(&edges)?;
     fill_rule_free(&edges, &suspects)?;
     let pieces = pieces(&edges, splits);
@@ -145,12 +175,13 @@ fn area2(r: &[Pt]) -> i128 {
         .sum()
 }
 
-/// Stage 1: the directed edges of both operands, each polygon counted counter-clockwise.
-fn directed_edges(a: &[Vec<Pt>], b: &[Vec<Pt>]) -> Result<Vec<DirEdge>, Refusal> {
+/// Stage 1: the directed edges of both operands, each ring counted counter-clockwise, or clockwise
+/// when it is a hole (`true` beside it).
+fn directed_edges(a: &[(Vec<Pt>, bool)], b: &[(Vec<Pt>, bool)]) -> Result<Vec<DirEdge>, Refusal> {
     let mut out = Vec::new();
     let mut n = 0;
     for (tag, polys) in [a, b].into_iter().enumerate() {
-        for poly in polys {
+        for (poly, hole) in polys {
             n += 1;
             let r = open(poly);
             if r.len() < 3 {
@@ -159,7 +190,7 @@ fn directed_edges(a: &[Vec<Pt>], b: &[Vec<Pt>]) -> Result<Vec<DirEdge>, Refusal>
             if let Some(&p) = r.iter().find(|p| !seg::in_range(**p)) {
                 return Err(Refusal::Range(p));
             }
-            let ccw = area2(r) >= 0;
+            let ccw = (area2(r) >= 0) != *hole;
             for i in 0..r.len() {
                 let (p, q) = (r[i], r[(i + 1) % r.len()]);
                 if p == q {
@@ -619,6 +650,27 @@ mod tests {
         let r = boolean_any(&key, &[], Op::Or).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].holes.len(), 1);
+    }
+
+    /// Rule: polygon-with-hole operands keep their holes (a hole ring is not turned into a hull).
+    #[test]
+    fn polygons_with_holes_as_operands() {
+        let ring = boolean_any(&[sq(0, 0, 20, 20)], &[vec![(10, 4), (16, 10), (10, 16), (4, 10)]], Op::Not).unwrap();
+        // a diamond inside the hole touches nothing of the ring
+        let inner = boolean_any(&[vec![(10, 7), (13, 10), (10, 13), (7, 10)]], &[], Op::Or).unwrap();
+        assert_eq!(boolean_polygons(&ring, &inner, Op::And).unwrap(), vec![]);
+        assert_eq!(boolean_polygons(&ring, &inner, Op::Or).unwrap().len(), 2);
+        // rectilinear rings with holes take the scanline and agree with the general method
+        let frame = boolean_any(&[sq(0, 0, 30, 30)], &[sq(10, 10, 20, 20)], Op::Not).unwrap();
+        let bar = boolean_any(&[sq(5, 12, 25, 18)], &[], Op::Or).unwrap();
+        let fast = boolean_polygons(&frame, &bar, Op::Xor).unwrap();
+        let gen = boolean_general(&[sq(0, 0, 30, 30)], &[sq(10, 10, 20, 20)], Op::Not).unwrap();
+        assert_eq!(gen, frame);
+        let frame4 = [sq(0, 0, 10, 30), sq(20, 0, 30, 30), sq(0, 0, 30, 10), sq(0, 20, 30, 30)];
+        assert_eq!(fast, boolean_general(&frame4, &[sq(5, 12, 25, 18)], Op::Xor).unwrap());
+        assert_eq!(fast.len(), 2, "the hole grows round an island of the bar");
+        assert_eq!(tiles_of(&frame).unwrap().iter().map(|t| t.area()).sum::<i64>(), 800);
+        assert!(tiles_of(&ring).is_none());
     }
 
     /// Rule: shapes meeting at one corner point stay two polygons.
