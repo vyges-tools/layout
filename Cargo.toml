@@ -16,7 +16,7 @@ tcmalloc = ["dep:vyges-tcmalloc-lib"]
 # The shared geometry crate (itself std-only). Pulled from git like the other
 # cross-repo deps in the suite, so any consumer building vyges-layout resolves it.
 [dependencies]
-vyges-geom = { git = "https://github.com/vyges-tools/geom", branch = "main" }
+vyges-geom = { git = "https://github.com/vyges-tools/geom", branch = "deck-tvf" } # back to main when geom deck-tvf merges
 # Pure-Rust DEFLATE (no C, permissive) for OASIS CBLOCK decompression — the default
 # compressed form real writers emit. Keeps the "no C toolchain, cross-platform" story.
 miniz_oxide = "0.8"

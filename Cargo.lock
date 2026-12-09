@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "vyges-geom"
 version = "0.1.56"
-source = "git+https://github.com/vyges-tools/geom?branch=main#64a18df2ab38a6ca7ee409f25ce82a4501018725"
+source = "git+https://github.com/vyges-tools/geom?branch=deck-tvf#460604c41cea8634ce7b83462c35389359d5f5d3"
 
 [[package]]
 name = "vyges-layout"
