@@ -19,8 +19,8 @@ dependencies = [
 
 [[package]]
 name = "vyges-geom"
-version = "0.1.56"
-source = "git+https://github.com/vyges-tools/geom?branch=main#5f9e382cde5c8eb96373b90a153c43e1ea582c78"
+version = "0.1.57"
+source = "git+https://github.com/vyges-tools/geom?branch=main#cf3e424f3892f60e5e053313d2fbf65ce5a23d6d"
 
 [[package]]
 name = "vyges-layout"
