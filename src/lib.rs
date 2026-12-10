@@ -27,8 +27,9 @@ pub mod gds;
 pub mod oasis;
 // `geom` and `index` live in the shared `vyges-geom` crate; re-export them so the
 // layout-side engines keep using `vyges_layout::geom` / `::index` unchanged.
-pub use vyges_geom::{geom, index};
+pub use vyges_geom::{geom, index, seg};
 pub mod boolean;
+pub mod boolean_any;
 pub mod contour;
 pub mod edges;
 pub mod sizing;
