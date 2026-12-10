@@ -73,7 +73,8 @@ fn main() {
     println!("layout: {path}   top: {top}   flat elements: {}", flat.elements.len());
 
     // bucket manhattan boundaries by (layer, datatype)
-    let mut by_layer: BTreeMap<(i16, i16), Vec<Vec<(i32, i32)>>> = BTreeMap::new();
+    type Boundaries = Vec<Vec<(i32, i32)>>;
+    let mut by_layer: BTreeMap<(i16, i16), Boundaries> = BTreeMap::new();
     let mut approx = 0usize;
     for el in &flat.elements {
         let (l, d, pts) = match el {

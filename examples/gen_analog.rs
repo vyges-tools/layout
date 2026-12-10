@@ -6,6 +6,7 @@
 //!   - MIM capacitor: a bottom plate (65/20) and an overlapping top plate (66/20) on
 //!     two different layers — their AND is the capacitor area.
 //!   - resistor snake (64/20, poly): a serpentine (S-shaped) rectilinear polygon.
+//!
 //! Run: `cargo run --example gen_analog`.
 use vyges_layout::gds::{Cell, Element, Library};
 use vyges_layout::geom::Rect;
@@ -35,8 +36,7 @@ fn main() {
         (400, 500), (700, 500), (700, 600), (300, 600), (300, 300),
     ];
 
-    let mut lib = Library::default();
-    lib.name = "ANALOG".into();
+    let mut lib = Library { name: "ANALOG".into(), ..Default::default() };
     lib.cells.push(Cell {
         name: "analog".into(),
         elements: vec![

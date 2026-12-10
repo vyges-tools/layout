@@ -356,7 +356,7 @@ fn ascii(d: &[u8]) -> String {
 
 fn str_bytes(s: &str) -> Vec<u8> {
     let mut b = s.as_bytes().to_vec();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         b.push(0); // records must be even length
     }
     b
@@ -446,8 +446,7 @@ mod tests {
 
     #[test]
     fn library_round_trip() {
-        let mut lib = Library::default();
-        lib.name = "TOP".into();
+        let mut lib = Library { name: "TOP".into(), ..Default::default() };
         lib.cells.push(Cell {
             name: "box".into(),
             elements: vec![Element::Boundary {

@@ -30,19 +30,19 @@ fn esc(s: &str) -> String {
 
 pub fn to_svg(s: &Scene) -> String {
     let mut o = String::new();
-    let _ = write!(
+    let _ = writeln!(
         o,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" \
          viewBox=\"0 0 {:.0} {:.0}\" \
-         font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n",
+         font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">",
         s.width, s.height, s.width, s.height
     );
     if !s.title.is_empty() {
-        let _ = write!(o, "<title>{}</title>\n", esc(&s.title));
+        let _ = writeln!(o, "<title>{}</title>", esc(&s.title));
     }
-    let _ = write!(
+    let _ = writeln!(
         o,
-        "<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
+        "<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>",
         hex(s.background)
     );
 
@@ -70,7 +70,7 @@ pub fn to_svg(s: &Scene) -> String {
                 if let Some(c) = stroke {
                     let _ = write!(o, " stroke=\"{}\" stroke-width=\"{stroke_width:.1}\"", hex(*c));
                 }
-                let _ = write!(o, "/>\n");
+                let _ = writeln!(o, "/>");
             }
             Shape::Line {
                 x1,
@@ -81,10 +81,10 @@ pub fn to_svg(s: &Scene) -> String {
                 width,
                 dashed,
             } => {
-                let _ = write!(
+                let _ = writeln!(
                     o,
                     "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
-                     stroke=\"{}\" stroke-width=\"{width:.1}\"{}/>\n",
+                     stroke=\"{}\" stroke-width=\"{width:.1}\"{}/>",
                     hex(*stroke),
                     if *dashed { " stroke-dasharray=\"4 2\"" } else { "" }
                 );
@@ -98,10 +98,10 @@ pub fn to_svg(s: &Scene) -> String {
                 anchor,
                 bold,
             } => {
-                let _ = write!(
+                let _ = writeln!(
                     o,
                     "<text x=\"{x:.1}\" y=\"{y:.1}\" font-size=\"{size:.1}\" fill=\"{}\" \
-                     text-anchor=\"{}\"{}>{}</text>\n",
+                     text-anchor=\"{}\"{}>{}</text>",
                     hex(*fill),
                     anchor.svg(),
                     if *bold { " font-weight=\"600\"" } else { "" },
@@ -112,10 +112,10 @@ pub fn to_svg(s: &Scene) -> String {
     }
     // Last, so it is never painted over by the scene's own shapes.
     if let Some(c) = &s.credit {
-        let _ = write!(
+        let _ = writeln!(
             o,
             "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"{CREDIT_SIZE:.1}\" fill=\"{}\" \
-             text-anchor=\"end\">{}</text>\n",
+             text-anchor=\"end\">{}</text>",
             s.width - CREDIT_INSET,
             s.height - CREDIT_INSET,
             hex(CREDIT_COLOR),

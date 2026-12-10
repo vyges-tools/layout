@@ -9,8 +9,7 @@ fn boundary(layer: i16, datatype: i16, r: Rect) -> Element {
 }
 
 fn main() {
-    let mut lib = Library::default();
-    lib.name = "EXAMPLE".into();
+    let mut lib = Library { name: "EXAMPLE".into(), ..Default::default() };
     lib.cells.push(Cell {
         name: "tile".into(),
         elements: vec![boundary(68, 20, Rect::new(0, 0, 200, 200))],

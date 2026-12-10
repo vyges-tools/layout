@@ -316,10 +316,8 @@ pub fn trace(layers: &[(Ld, Vec<Poly>)], cuts: &[Cut], labels: &[(String, i16, i
 
     // 4. per-net cut count (a cut belongs to the net of a prim it joins).
     let mut cut_count = vec![0usize; nnets];
-    for owner in &cut_owner {
-        if let Some(pi) = owner {
-            cut_count[net_id[*pi]] += 1;
-        }
+    for pi in cut_owner.iter().flatten() {
+        cut_count[net_id[*pi]] += 1;
     }
 
     // 5. names from labels — prefer a prim on the label's own layer number, else any.
