@@ -24,6 +24,10 @@ impl Tf {
             (self.m[1][0] * x + self.m[1][1] * y + self.t.1).round() as i32,
         )
     }
+    /// The magnification, which a path's width takes like its points do.
+    fn scale(&self) -> f64 {
+        self.m[0][0].hypot(self.m[1][0])
+    }
     /// self ∘ inner  (apply inner first, then self)
     fn then(&self, inner: &Tf) -> Tf {
         let m = [
@@ -94,7 +98,7 @@ fn expand(
             Element::Path { layer, datatype, width, pts } => out.push(Element::Path {
                 layer: *layer,
                 datatype: *datatype,
-                width: *width,
+                width: (*width as f64 * tf.scale()).round() as i32,
                 pts: pts.iter().map(|&p| tf.apply(p)).collect(),
             }),
             Element::Box { layer, boxtype, pts } => out.push(Element::Box {
@@ -163,5 +167,16 @@ mod tests {
         } else {
             panic!();
         }
+    }
+
+    #[test]
+    fn a_magnified_path_is_wider_too() {
+        let path = |width, pts| Element::Path { layer: 1, datatype: 0, width, pts };
+        let refer = |mag, angle| Element::Sref { sname: "leaf".into(), x: 0, y: 0, reflect: true, mag, angle };
+        let mut lib = Library::default();
+        lib.cells.push(Cell { name: "leaf".into(), elements: vec![path(10, vec![(0, 0), (100, 0)])] });
+        lib.cells.push(Cell { name: "top".into(), elements: vec![refer(1.0, 90.0), refer(2.0, 0.0)] });
+        let flat = flatten(&lib, "top").unwrap();
+        assert_eq!(flat.elements, [path(10, vec![(0, 0), (0, 100)]), path(20, vec![(0, 0), (200, 0)])]);
     }
 }

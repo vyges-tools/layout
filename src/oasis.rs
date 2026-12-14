@@ -167,8 +167,13 @@ fn write_elem(o: &mut Vec<u8>, el: &Element, refnum: &dyn Fn(&str) -> Option<u64
         Element::Boundary { layer, datatype, pts } => write_shape(o, *layer, *datatype, pts),
         Element::Box { layer, boxtype, pts } => write_shape(o, *layer, *boxtype, pts),
         Element::Path { layer, datatype, width, pts } => {
-            for r in stroke_path(*width, pts) {
-                write_rectangle(o, *layer, *datatype, &r);
+            match crate::path::outline(*width, pts) {
+                Some(p) => write_shape(o, *layer, *datatype, &p),
+                None => {
+                    for r in stroke_path(*width, pts) {
+                        write_rectangle(o, *layer, *datatype, &r);
+                    }
+                }
             }
         }
         Element::Sref { sname, x, y, reflect, mag, angle } => {
@@ -267,7 +272,7 @@ fn write_placement(o: &mut Vec<u8>, refnum: u64, x: i32, y: i32, reflect: bool, 
     }
 }
 
-/// Stroke a (Manhattan) centre-line path of full `width` into flush-ended rectangles.
+/// Stroke a path that [`crate::path::outline`] does not describe into one rectangle per segment.
 fn stroke_path(width: i32, pts: &[(i32, i32)]) -> Vec<Rect> {
     let mut out = Vec::new();
     if width <= 0 {
@@ -321,6 +326,19 @@ pub fn parse(b: &[u8]) -> Result<Library, OasisError> {
     Ok(st.lib)
 }
 
+/// Where a path ends, measured from its end point.
+#[derive(Clone, Copy)]
+enum End {
+    By(i32),
+    HalfWidth,
+}
+
+impl Default for End {
+    fn default() -> Self {
+        End::By(0)
+    }
+}
+
 /// Reader state threaded through the record stream — including any CBLOCK-compressed
 /// sub-streams, which `process` re-enters with the same modal/table state.
 #[derive(Default)]
@@ -336,6 +354,8 @@ struct ParseState {
     m_layer: i16,
     m_datatype: i16,
     m_halfwidth: i64,
+    // how far a path runs on past its first and its last point
+    m_extend: [End; 2],
     m_geom_w: i64,
     m_geom_h: i64,
     m_geom_ctype: u64,
@@ -745,8 +765,7 @@ fn read_point_list(b: &[u8], i: &mut usize, closed: bool) -> Result<Vec<(i64, i6
 }
 
 /// PATH record → an open centre-line polyline with a width (`Element::Path`). The
-/// per-end extension scheme is parsed (to stay byte-aligned) but not modeled — our
-/// consumers use the centre-line and width; ends are stroked flush.
+/// element's ends are flush, so an extended path gets its end points moved out.
 fn read_path(b: &[u8], i: &mut usize, st: &mut ParseState) -> GeoResult {
     let info = rb(b, i)?;
     let (e, w, p, x, y, r, d, l) = (
@@ -765,11 +784,14 @@ fn read_path(b: &[u8], i: &mut usize, st: &mut ParseState) -> GeoResult {
     if e {
         // extension-scheme byte: bits 2-3 start, bits 0-1 end; 3 = explicit signed-int
         let ext = rb(b, i)?;
-        if (ext >> 2) & 3 == 3 {
-            rs(b, i)?;
-        }
-        if ext & 3 == 3 {
-            rs(b, i)?;
+        // 0 = as the last path, 1 = flush, 2 = half the width, 3 = given here
+        for (bits, modal) in [((ext >> 2) & 3, 0), (ext & 3, 1)] {
+            match bits {
+                1 => st.m_extend[modal] = End::By(0),
+                2 => st.m_extend[modal] = End::HalfWidth,
+                3 => st.m_extend[modal] = End::By(rs(b, i)? as i32),
+                _ => {}
+            }
         }
     }
     let deltas = if p {
@@ -794,6 +816,11 @@ fn read_path(b: &[u8], i: &mut usize, st: &mut ParseState) -> GeoResult {
         cy += dy;
         pts.push((cx as i32, cy as i32));
     }
+    let [start, end] = st.m_extend.map(|e| match e {
+        End::By(d) => d,
+        End::HalfWidth => st.m_halfwidth as i32,
+    });
+    crate::path::extend_ends(&mut pts, start, end);
     Ok((Element::Path { layer: st.m_layer, datatype: st.m_datatype, width: (2 * st.m_halfwidth) as i32, pts }, reps))
 }
 
@@ -1682,5 +1709,34 @@ mod tests {
         skip_property(&buf, &mut i, R_PROPERTY).unwrap();
         assert_eq!(i, 1, "only the info byte is consumed when V=1");
         assert_eq!(buf[i], 0x63);
+    }
+
+    /// Each end style moves its own end point, and a path that names none repeats the last one.
+    #[test]
+    fn a_path_is_read_with_its_drawn_length() {
+        let mut st = ParseState::default();
+        let mut read = |ext: Option<(u8, &[i32])>| {
+            // the record's own fields: layer, datatype, half-width 10, the ends, one step of 100 right
+            let mut b = vec![0x63 | if ext.is_some() { 0x80 } else { 0 }];
+            b.extend_from_slice(&[7, 0, 10]);
+            if let Some((scheme, by)) = ext {
+                b.push(scheme);
+                by.iter().for_each(|d| ws(&mut b, *d as i64));
+            }
+            b.extend_from_slice(&[0, 1]);
+            ws(&mut b, 100);
+            let mut i = 0;
+            let (el, _) = read_path(&b, &mut i, &mut st).unwrap();
+            assert_eq!(i, b.len());
+            match el {
+                Element::Path { width: 20, pts, .. } => (pts[0].0, pts[1].0),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(read(None), (0, 100));
+        assert_eq!(read(Some((0b1010, &[]))), (-10, 110));
+        assert_eq!(read(None), (-10, 110));
+        assert_eq!(read(Some((0b1101, &[3]))), (-3, 100));
+        assert_eq!(read(Some((0b1111, &[-4, 7]))), (4, 107));
     }
 }

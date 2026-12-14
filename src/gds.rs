@@ -5,9 +5,11 @@
 //! big-endian `i32`; `UNITS` carries two 8-byte GDS reals (user unit, db unit in
 //! metres). v0 reads BOUNDARY/PATH/SREF/AREF/BOX (TEXT skipped) and writes them back.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Element {
     Boundary { layer: i16, datatype: i16, pts: Vec<(i32, i32)> },
+    /// A centre line of full `width` with flush ends: reading moves the end points of an extended
+    /// path out to where it really ends. Round ends (path type 1) read as flush.
     Path { layer: i16, datatype: i16, width: i32, pts: Vec<(i32, i32)> },
     Sref { sname: String, x: i32, y: i32, reflect: bool, mag: f64, angle: f64 },
     Aref { sname: String, cols: i16, rows: i16, pts: Vec<(i32, i32)>, reflect: bool, mag: f64, angle: f64 },
@@ -70,6 +72,9 @@ const STRING: u8 = 0x19;
 const STRANS: u8 = 0x1A;
 const MAG: u8 = 0x1B;
 const ANGLE: u8 = 0x1C;
+const PATHTYPE: u8 = 0x21;
+const BGNEXTN: u8 = 0x30;
+const ENDEXTN: u8 = 0x31;
 const BOX: u8 = 0x2D;
 const BOXTYPE: u8 = 0x2E;
 
@@ -122,6 +127,9 @@ impl Library {
                 LAYER => e.layer = be_i16(data),
                 DATATYPE | BOXTYPE | TEXTTYPE => e.datatype = be_i16(data),
                 WIDTH => e.width = be_i32(data),
+                PATHTYPE => e.path_type = be_i16(data),
+                BGNEXTN => e.extend.0 = be_i32(data),
+                ENDEXTN => e.extend.1 = be_i32(data),
                 SNAME => e.sname = ascii(data),
                 STRING => e.text = ascii(data),
                 COLROW => {
@@ -173,6 +181,8 @@ struct Eb {
     layer: i16,
     datatype: i16,
     width: i32,
+    path_type: i16,
+    extend: (i32, i32),
     sname: String,
     cols: i16,
     rows: i16,
@@ -191,12 +201,18 @@ impl Eb {
                 datatype: self.datatype,
                 pts: self.pts.clone(),
             }),
-            PATH => Some(Element::Path {
-                layer: self.layer,
-                datatype: self.datatype,
-                width: self.width,
-                pts: self.pts.clone(),
-            }),
+            PATH => {
+                // a negative width is an absolute one: the same width, not scaled by a reference
+                let width = self.width.saturating_abs();
+                let mut pts = self.pts.clone();
+                let (start, end) = match self.path_type {
+                    2 => (width / 2, width / 2),
+                    4 => self.extend,
+                    _ => (0, 0),
+                };
+                crate::path::extend_ends(&mut pts, start, end);
+                Some(Element::Path { layer: self.layer, datatype: self.datatype, width, pts })
+            }
             SREF => self.pts.first().map(|&(x, y)| Element::Sref {
                 sname: self.sname.clone(),
                 x,
@@ -467,5 +483,34 @@ mod tests {
             }
             _ => panic!("expected boundary"),
         }
+    }
+
+    /// The end points of an extended path are where it ends, and it writes and reads back as that.
+    #[test]
+    fn a_path_is_read_with_its_drawn_length() {
+        let read = |kind: i16, ext: (i32, i32), width: i32| {
+            let cell = Cell { name: "c".into(), elements: vec![] };
+            let mut b = Library { cells: vec![cell], ..Library::default() }.to_bytes();
+            b.truncate(b.len() - 8); // without ENDSTR and ENDLIB
+            rec(&mut b, PATH, 0x00, &[]);
+            rec(&mut b, LAYER, 0x02, &7i16.to_be_bytes());
+            rec(&mut b, DATATYPE, 0x02, &0i16.to_be_bytes());
+            rec(&mut b, PATHTYPE, 0x02, &kind.to_be_bytes());
+            rec(&mut b, WIDTH, 0x03, &width.to_be_bytes());
+            rec(&mut b, BGNEXTN, 0x03, &ext.0.to_be_bytes());
+            rec(&mut b, ENDEXTN, 0x03, &ext.1.to_be_bytes());
+            rec(&mut b, XY, 0x03, &xy_bytes(&[(0, 0), (100, 0)]));
+            rec(&mut b, ENDEL, 0x00, &[]);
+            rec(&mut b, ENDSTR, 0x00, &[]);
+            rec(&mut b, ENDLIB, 0x00, &[]);
+            let lib = Library::parse(&b).unwrap();
+            assert_eq!(Library::parse(&lib.to_bytes()).unwrap().cells[0].elements, lib.cells[0].elements);
+            lib.cells[0].elements.clone()
+        };
+        let want = |x0, x1| vec![Element::Path { layer: 7, datatype: 0, width: 20, pts: vec![(x0, 0), (x1, 0)] }];
+        assert_eq!(read(0, (0, 0), 20), want(0, 100));
+        assert_eq!(read(2, (0, 0), 20), want(-10, 110));
+        assert_eq!(read(4, (3, 7), 20), want(-3, 107));
+        assert_eq!(read(0, (0, 0), -20), want(0, 100));
     }
 }
