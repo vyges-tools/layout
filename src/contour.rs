@@ -20,31 +20,40 @@
 //! Input rectangles may abut or share partial edges but must not overlap in area
 //! (the `boolean_poly` output guarantees this).
 
-use std::collections::HashMap;
-
 use crate::geom::Rect;
 
 /// Trace the boundary of the union of `rects` into closed, oriented rings.
 /// Each ring is closed (first point == last). Outer rings are CCW, holes CW.
+///
+/// Flat sorted vectors throughout, no maps: a deck evaluator calls this once per merged polygon, hundreds of
+/// thousands of times on a few tiles each, and per-line maps of small vectors made allocation the cost. The
+/// walls are sorted before stitching, so the output does not depend on how they were grouped (the previous
+/// map-based version is kept in the tests and must give the same rings).
 pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
     // --- 1. boundary walls as directed maximal segments -----------------------
-    // Vertical walls: group left(+1)/right(-1) edges by x.
-    let mut vcol: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new(); // x -> [(ylo,yhi,sign)]
-    // Horizontal walls: group bottom(+1)/top(-1) edges by y.
-    let mut hrow: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new(); // y -> [(xlo,xhi,sign)]
+    // Every rectangle side as a signed interval on its line: (line, lo, hi, sign). Left and bottom sides +1,
+    // right and top sides -1; abutting opposite sides cancel in the signed sweep along each line.
+    let mut vwalls: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(rects.len() * 2);
+    let mut hwalls: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(rects.len() * 2);
     for r in rects {
         if r.x0 == r.x1 || r.y0 == r.y1 {
             continue;
         }
-        vcol.entry(r.x0).or_default().push((r.y0, r.y1, 1)); // left edge
-        vcol.entry(r.x1).or_default().push((r.y0, r.y1, -1)); // right edge
-        hrow.entry(r.y0).or_default().push((r.x0, r.x1, 1)); // bottom edge
-        hrow.entry(r.y1).or_default().push((r.x0, r.x1, -1)); // top edge
+        vwalls.push((r.x0, r.y0, r.y1, 1)); // left edge
+        vwalls.push((r.x1, r.y0, r.y1, -1)); // right edge
+        hwalls.push((r.y0, r.x0, r.x1, 1)); // bottom edge
+        hwalls.push((r.y1, r.x0, r.x1, -1)); // top edge
     }
+    vwalls.sort_unstable();
+    hwalls.sort_unstable();
 
-    let mut edges: Vec<[(i32, i32); 2]> = Vec::new(); // directed [from, to]
-    for (&x, ivals) in &vcol {
-        for (lo, hi, net) in signed_runs(ivals) {
+    let mut edges: Vec<[(i32, i32); 2]> = Vec::with_capacity(vwalls.len() + hwalls.len()); // directed [from, to]
+    let mut ev: Vec<(i32, i32)> = Vec::new();
+    let mut runs: Vec<(i32, i32, i32)> = Vec::new();
+    for line in vwalls.chunk_by(|a, b| a.0 == b.0) {
+        let x = line[0].0;
+        signed_runs(line, &mut ev, &mut runs);
+        for &(lo, hi, net) in &runs {
             match net {
                 // union left wall: interior to the east → travel south (interior on left)
                 1 => edges.push([(x, hi), (x, lo)]),
@@ -54,8 +63,10 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
             }
         }
     }
-    for (&y, ivals) in &hrow {
-        for (lo, hi, net) in signed_runs(ivals) {
+    for line in hwalls.chunk_by(|a, b| a.0 == b.0) {
+        let y = line[0].0;
+        signed_runs(line, &mut ev, &mut runs);
+        for &(lo, hi, net) in &runs {
             match net {
                 // union bottom wall: interior to the north → travel east (interior on left)
                 1 => edges.push([(lo, y), (hi, y)]),
@@ -70,58 +81,49 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
     edges.sort_unstable();
 
     // --- 2. split every segment at all vertices, then stitch ------------------
-    // Index every boundary vertex by its supporting line once, so splitting a
-    // maximal segment binary-searches only its own line's vertices (O(log N) per
-    // segment) instead of filtering the global vertex list (O(N) per segment).
-    let mut col_ys: HashMap<i32, Vec<i32>> = HashMap::new(); // x -> sorted, deduped ys
-    let mut row_xs: HashMap<i32, Vec<i32>> = HashMap::new(); // y -> sorted, deduped xs
+    // Every boundary vertex, sorted by its column (x, y) and by its row (y, x): splitting a maximal segment
+    // binary-searches its own line's run of vertices.
+    let mut col: Vec<(i32, i32)> = Vec::with_capacity(edges.len() * 2);
+    let mut row: Vec<(i32, i32)> = Vec::with_capacity(edges.len() * 2);
     for e in &edges {
         for &(vx, vy) in e.iter() {
-            col_ys.entry(vx).or_default().push(vy);
-            row_xs.entry(vy).or_default().push(vx);
+            col.push((vx, vy));
+            row.push((vy, vx));
         }
     }
-    for ys in col_ys.values_mut() {
-        ys.sort_unstable();
-        ys.dedup();
-    }
-    for xs in row_xs.values_mut() {
-        xs.sort_unstable();
-        xs.dedup();
-    }
+    col.sort_unstable();
+    col.dedup();
+    row.sort_unstable();
+    row.dedup();
 
-    let mut units: Vec<[(i32, i32); 2]> = Vec::new();
+    let mut units: Vec<[(i32, i32); 2]> = Vec::with_capacity(edges.len());
     for e in &edges {
         let (a, b) = (e[0], e[1]);
         if a.0 == b.0 {
-            // vertical: vertices on this column within [lo, hi] (binary-searched range)
+            // vertical: vertices on this column within [lo, hi]
             let x = a.0;
             let (lo, hi) = (a.1.min(b.1), a.1.max(b.1));
-            let col = &col_ys[&x];
-            let i0 = col.partition_point(|&vy| vy < lo);
-            let i1 = col.partition_point(|&vy| vy <= hi);
-            let ys = &col[i0..i1];
+            let i0 = col.partition_point(|&v| v < (x, lo));
+            let i1 = col.partition_point(|&v| v <= (x, hi));
             let going_up = b.1 > a.1;
-            for w in ys.windows(2) {
+            for w in col[i0..i1].windows(2) {
                 if going_up {
-                    units.push([(x, w[0]), (x, w[1])]);
+                    units.push([(x, w[0].1), (x, w[1].1)]);
                 } else {
-                    units.push([(x, w[1]), (x, w[0])]);
+                    units.push([(x, w[1].1), (x, w[0].1)]);
                 }
             }
         } else {
             let y = a.1;
             let (lo, hi) = (a.0.min(b.0), a.0.max(b.0));
-            let row = &row_xs[&y];
-            let i0 = row.partition_point(|&vx| vx < lo);
-            let i1 = row.partition_point(|&vx| vx <= hi);
-            let xs = &row[i0..i1];
+            let i0 = row.partition_point(|&v| v < (y, lo));
+            let i1 = row.partition_point(|&v| v <= (y, hi));
             let going_right = b.0 > a.0;
-            for w in xs.windows(2) {
+            for w in row[i0..i1].windows(2) {
                 if going_right {
-                    units.push([(w[0], y), (w[1], y)]);
+                    units.push([(w[0].1, y), (w[1].1, y)]);
                 } else {
-                    units.push([(w[1], y), (w[0], y)]);
+                    units.push([(w[1].1, y), (w[0].1, y)]);
                 }
             }
         }
@@ -139,27 +141,27 @@ pub fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
 /// it does not depend on which edge a walk starts from. Rings are then the cycles of that
 /// pairing, walked in edge order.
 fn stitch(units: &[[(i32, i32); 2]]) -> Vec<Vec<(i32, i32)>> {
-    // adjacency: start point -> unit-edge indices
-    let mut out_of: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    for (i, u) in units.iter().enumerate() {
-        out_of.entry(u[0]).or_default().push(i);
-    }
+    // the edges leaving each point: unit indices sorted by their start point
+    let mut out_of: Vec<((i32, i32), usize)> = units.iter().enumerate().map(|(i, u)| (u[0], i)).collect();
+    out_of.sort_unstable();
     let next: Vec<Option<usize>> = units
         .iter()
         .map(|e| {
             let din = dir(e[0], e[1]);
-            let cands = out_of.get(&e[1])?;
-            cands.iter().copied().min_by_key(|&c| (turn_rank(din, dir(units[c][0], units[c][1])), c))
+            let i0 = out_of.partition_point(|&(p, _)| p < e[1]);
+            let i1 = out_of.partition_point(|&(p, _)| p <= e[1]);
+            out_of[i0..i1].iter().map(|&(_, c)| c).min_by_key(|&c| (turn_rank(din, dir(units[c][0], units[c][1])), c))
         })
         .collect();
     let mut used = vec![false; units.len()];
 
     let mut rings: Vec<Vec<(i32, i32)>> = Vec::new();
+    let mut ring: Vec<(i32, i32)> = Vec::new();
     for start in 0..units.len() {
         if used[start] {
             continue;
         }
-        let mut ring: Vec<(i32, i32)> = Vec::new();
+        ring.clear();
         let mut ei = start;
         loop {
             used[ei] = true;
@@ -174,7 +176,7 @@ fn stitch(units: &[[(i32, i32); 2]]) -> Vec<Vec<(i32, i32)>> {
         if let Some(&first) = ring.first() {
             ring.push(first); // close
         }
-        let ring = simplify(ring);
+        let ring = simplify(&ring);
         if ring.len() >= 4 {
             rings.push(ring);
         }
@@ -182,23 +184,27 @@ fn stitch(units: &[[(i32, i32); 2]]) -> Vec<Vec<(i32, i32)>> {
     rings
 }
 
-/// Maximal runs of constant nonzero signed coverage over a set of signed intervals.
-/// Returns `(lo, hi, net)` with adjacent equal-`net` runs merged.
-fn signed_runs(ivals: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32)> {
-    let mut ev: Vec<(i32, i32)> = Vec::with_capacity(ivals.len() * 2);
-    for &(lo, hi, s) in ivals {
+/// Maximal runs of constant nonzero signed coverage over the signed intervals of one line, `(line, lo, hi,
+/// sign)`, into `out` as `(lo, hi, net)` with adjacent equal-`net` runs merged. `ev` is scratch.
+fn signed_runs(ivals: &[(i32, i32, i32, i32)], ev: &mut Vec<(i32, i32)>, out: &mut Vec<(i32, i32, i32)>) {
+    ev.clear();
+    out.clear();
+    for &(_, lo, hi, s) in ivals {
         ev.push((lo, s));
         ev.push((hi, -s));
     }
     ev.sort_unstable();
-    let mut raw: Vec<(i32, i32, i32)> = Vec::new();
     let mut acc = 0i32;
     let mut seg_start = 0i32;
     let mut i = 0;
     while i < ev.len() {
         let c = ev[i].0;
         if acc != 0 {
-            raw.push((seg_start, c, acc));
+            // merge with the run before when it ends here with the same net value
+            match out.last_mut() {
+                Some(last) if last.1 == seg_start && last.2 == acc => last.1 = c,
+                _ => out.push((seg_start, c, acc)),
+            }
         }
         while i < ev.len() && ev[i].0 == c {
             acc += ev[i].1;
@@ -206,18 +212,6 @@ fn signed_runs(ivals: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32)> {
         }
         seg_start = c;
     }
-    // merge adjacent runs with the same net value
-    let mut out: Vec<(i32, i32, i32)> = Vec::new();
-    for (lo, hi, net) in raw {
-        if let Some(last) = out.last_mut() {
-            if last.1 == lo && last.2 == net {
-                last.1 = hi;
-                continue;
-            }
-        }
-        out.push((lo, hi, net));
-    }
-    out
 }
 
 fn dir(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
@@ -247,9 +241,9 @@ fn turn_rank(din: (i32, i32), dout: (i32, i32)) -> i32 {
 }
 
 /// Drop collinear interior vertices from a closed ring.
-fn simplify(ring: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+fn simplify(ring: &[(i32, i32)]) -> Vec<(i32, i32)> {
     if ring.len() < 4 {
-        return ring;
+        return ring.to_vec();
     }
     // work on the open sequence (drop the duplicated closing point)
     let pts = &ring[..ring.len() - 1];
@@ -271,8 +265,251 @@ fn simplify(ring: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
     keep
 }
 
+/// The map-based version this replaced (2026-12-18), kept as the reference the faster one must match exactly.
+#[cfg(test)]
+mod reference {
+    use std::collections::HashMap;
+
+        use crate::geom::Rect;
+        use super::{dir, turn_rank};
+
+    /// Trace the boundary of the union of `rects` into closed, oriented rings.
+    /// Each ring is closed (first point == last). Outer rings are CCW, holes CW.
+    pub(super) fn trace_contours(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
+        // --- 1. boundary walls as directed maximal segments -----------------------
+        // Vertical walls: group left(+1)/right(-1) edges by x.
+        let mut vcol: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new(); // x -> [(ylo,yhi,sign)]
+        // Horizontal walls: group bottom(+1)/top(-1) edges by y.
+        let mut hrow: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new(); // y -> [(xlo,xhi,sign)]
+        for r in rects {
+            if r.x0 == r.x1 || r.y0 == r.y1 {
+                continue;
+            }
+            vcol.entry(r.x0).or_default().push((r.y0, r.y1, 1)); // left edge
+            vcol.entry(r.x1).or_default().push((r.y0, r.y1, -1)); // right edge
+            hrow.entry(r.y0).or_default().push((r.x0, r.x1, 1)); // bottom edge
+            hrow.entry(r.y1).or_default().push((r.x0, r.x1, -1)); // top edge
+        }
+
+        let mut edges: Vec<[(i32, i32); 2]> = Vec::new(); // directed [from, to]
+        for (&x, ivals) in &vcol {
+            for (lo, hi, net) in signed_runs(ivals) {
+                match net {
+                    // union left wall: interior to the east → travel south (interior on left)
+                    1 => edges.push([(x, hi), (x, lo)]),
+                    // union right wall: interior to the west → travel north
+                    -1 => edges.push([(x, lo), (x, hi)]),
+                    _ => {} // |net| != 1 can't happen for non-overlapping input
+                }
+            }
+        }
+        for (&y, ivals) in &hrow {
+            for (lo, hi, net) in signed_runs(ivals) {
+                match net {
+                    // union bottom wall: interior to the north → travel east (interior on left)
+                    1 => edges.push([(lo, y), (hi, y)]),
+                    // union top wall: interior to the south → travel west
+                    -1 => edges.push([(hi, y), (lo, y)]),
+                    _ => {}
+                }
+            }
+        }
+
+        // the walls in a fixed order, so the rings come out the same on every call
+        edges.sort_unstable();
+
+        // --- 2. split every segment at all vertices, then stitch ------------------
+        // Index every boundary vertex by its supporting line once, so splitting a
+        // maximal segment binary-searches only its own line's vertices (O(log N) per
+        // segment) instead of filtering the global vertex list (O(N) per segment).
+        let mut col_ys: HashMap<i32, Vec<i32>> = HashMap::new(); // x -> sorted, deduped ys
+        let mut row_xs: HashMap<i32, Vec<i32>> = HashMap::new(); // y -> sorted, deduped xs
+        for e in &edges {
+            for &(vx, vy) in e.iter() {
+                col_ys.entry(vx).or_default().push(vy);
+                row_xs.entry(vy).or_default().push(vx);
+            }
+        }
+        for ys in col_ys.values_mut() {
+            ys.sort_unstable();
+            ys.dedup();
+        }
+        for xs in row_xs.values_mut() {
+            xs.sort_unstable();
+            xs.dedup();
+        }
+
+        let mut units: Vec<[(i32, i32); 2]> = Vec::new();
+        for e in &edges {
+            let (a, b) = (e[0], e[1]);
+            if a.0 == b.0 {
+                // vertical: vertices on this column within [lo, hi] (binary-searched range)
+                let x = a.0;
+                let (lo, hi) = (a.1.min(b.1), a.1.max(b.1));
+                let col = &col_ys[&x];
+                let i0 = col.partition_point(|&vy| vy < lo);
+                let i1 = col.partition_point(|&vy| vy <= hi);
+                let ys = &col[i0..i1];
+                let going_up = b.1 > a.1;
+                for w in ys.windows(2) {
+                    if going_up {
+                        units.push([(x, w[0]), (x, w[1])]);
+                    } else {
+                        units.push([(x, w[1]), (x, w[0])]);
+                    }
+                }
+            } else {
+                let y = a.1;
+                let (lo, hi) = (a.0.min(b.0), a.0.max(b.0));
+                let row = &row_xs[&y];
+                let i0 = row.partition_point(|&vx| vx < lo);
+                let i1 = row.partition_point(|&vx| vx <= hi);
+                let xs = &row[i0..i1];
+                let going_right = b.0 > a.0;
+                for w in xs.windows(2) {
+                    if going_right {
+                        units.push([(w[0], y), (w[1], y)]);
+                    } else {
+                        units.push([(w[1], y), (w[0], y)]);
+                    }
+                }
+            }
+        }
+
+        stitch(&units)
+    }
+
+    /// Stitch directed unit edges (interior on the left) head to tail into closed, simplified rings.
+    ///
+    /// Each edge's successor is chosen at its head alone, among ALL the edges leaving that point:
+    /// the leftmost turn. Where two shapes touch at a point (two edges in, two out), the edges in
+    /// come from opposite sides, so the leftmost turns pair the two edges of each solid corner: the
+    /// pairing is one to one and keeps touching shapes apart (the minimum-coherence reading), and
+    /// it does not depend on which edge a walk starts from. Rings are then the cycles of that
+    /// pairing, walked in edge order.
+    fn stitch(units: &[[(i32, i32); 2]]) -> Vec<Vec<(i32, i32)>> {
+        // adjacency: start point -> unit-edge indices
+        let mut out_of: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, u) in units.iter().enumerate() {
+            out_of.entry(u[0]).or_default().push(i);
+        }
+        let next: Vec<Option<usize>> = units
+            .iter()
+            .map(|e| {
+                let din = dir(e[0], e[1]);
+                let cands = out_of.get(&e[1])?;
+                cands.iter().copied().min_by_key(|&c| (turn_rank(din, dir(units[c][0], units[c][1])), c))
+            })
+            .collect();
+        let mut used = vec![false; units.len()];
+
+        let mut rings: Vec<Vec<(i32, i32)>> = Vec::new();
+        for start in 0..units.len() {
+            if used[start] {
+                continue;
+            }
+            let mut ring: Vec<(i32, i32)> = Vec::new();
+            let mut ei = start;
+            loop {
+                used[ei] = true;
+                ring.push(units[ei][0]);
+                match next[ei] {
+                    Some(n) if !used[n] => ei = n,
+                    // back at `start` (any other used edge would mean the pairing is not one to one,
+                    // which a union boundary does not produce)
+                    _ => break,
+                }
+            }
+            if let Some(&first) = ring.first() {
+                ring.push(first); // close
+            }
+            let ring = super::simplify(&ring);
+            if ring.len() >= 4 {
+                rings.push(ring);
+            }
+        }
+        rings
+    }
+
+    /// Maximal runs of constant nonzero signed coverage over a set of signed intervals.
+    /// Returns `(lo, hi, net)` with adjacent equal-`net` runs merged.
+    fn signed_runs(ivals: &[(i32, i32, i32)]) -> Vec<(i32, i32, i32)> {
+        let mut ev: Vec<(i32, i32)> = Vec::with_capacity(ivals.len() * 2);
+        for &(lo, hi, s) in ivals {
+            ev.push((lo, s));
+            ev.push((hi, -s));
+        }
+        ev.sort_unstable();
+        let mut raw: Vec<(i32, i32, i32)> = Vec::new();
+        let mut acc = 0i32;
+        let mut seg_start = 0i32;
+        let mut i = 0;
+        while i < ev.len() {
+            let c = ev[i].0;
+            if acc != 0 {
+                raw.push((seg_start, c, acc));
+            }
+            while i < ev.len() && ev[i].0 == c {
+                acc += ev[i].1;
+                i += 1;
+            }
+            seg_start = c;
+        }
+        // merge adjacent runs with the same net value
+        let mut out: Vec<(i32, i32, i32)> = Vec::new();
+        for (lo, hi, net) in raw {
+            if let Some(last) = out.last_mut() {
+                if last.1 == lo && last.2 == net {
+                    last.1 = hi;
+                    continue;
+                }
+            }
+            out.push((lo, hi, net));
+        }
+        out
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
+    /// The flat-vector version gives exactly the rings the map-based version gave, ring for ring and point for
+    /// point, on random unions (the tiles a boolean returns), abutting tiles split at random, checkerboards (every
+    /// cell touches four others at a point) and degenerate rectangles.
+    #[test]
+    fn same_rings_as_the_map_based_version() {
+        let mut g: u64 = 0x2545f4914f6cdd1d;
+        let mut rnd = |lo: i32, hi: i32| {
+            g ^= g << 13;
+            g ^= g >> 7;
+            g ^= g << 17;
+            lo + (g % (hi - lo) as u64) as i32
+        };
+        let mut cases: Vec<Vec<Rect>> = vec![vec![], vec![r(0, 0, 0, 5)], vec![r(0, 0, 5, 0), r(1, 1, 4, 4)]];
+        for n in 1..400usize {
+            let raw: Vec<Rect> = (0..n % 40 + 1)
+                .map(|_| {
+                    let (x, y) = (rnd(0, 60), rnd(0, 60));
+                    r(x, y, x + rnd(1, 30), y + rnd(1, 30))
+                })
+                .collect();
+            cases.push(crate::boolean::boolean(&raw, &[], crate::boolean::Op::Or));
+            // one rectangle cut into abutting strips at random points
+            let (x0, y0, x1, y1) = (rnd(0, 20), rnd(0, 20), rnd(30, 60), rnd(30, 60));
+            let mut cuts: Vec<i32> = (0..n % 7).map(|_| rnd(x0 + 1, x1)).collect();
+            cuts.extend([x0, x1]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            cases.push(cuts.windows(2).map(|w| r(w[0], y0, w[1], y1)).collect());
+        }
+        for side in 1..12 {
+            cases.push((0..side).flat_map(|i| (0..side).filter(move |j| (i + j) % 2 == 0).map(move |j| r(i * 10, j * 10, i * 10 + 10, j * 10 + 10))).collect());
+        }
+        for (k, c) in cases.iter().enumerate() {
+            assert_eq!(trace_contours(c), super::reference::trace_contours(c), "case {k}: {c:?}");
+        }
+    }
+
     use super::*;
 
     fn r(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
