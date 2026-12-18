@@ -189,34 +189,50 @@ fn emit(key: Line, spans: &[(i32, i32)], forward: bool) -> Vec<Edge> {
         .collect()
 }
 
-/// Parts of `a` that lie on (are collinear-overlapping with) an edge of `b`.
-pub fn edges_and(a: &[Edge], b: &[Edge]) -> Vec<Edge> {
-    let cov = cover_map(b);
-    let mut out = Vec::new();
-    for e in a {
-        if let Some((k, span, fwd)) = line_span(e) {
-            if let Some(c) = cov.get(&k) {
-                out.extend(emit(k, &intersect_1d(span, c), fwd));
-            }
+/// `b`'s edges as merged spans per supporting line, built once and queried per edge: what
+/// [`edges_and`] and [`edges_not`] compute, for a caller that asks about one edge of `a` at a time
+/// (building the cover per edge is quadratic in `b`).
+pub struct EdgeCover(std::collections::BTreeMap<Line, Vec<(i32, i32)>>);
+
+impl EdgeCover {
+    pub fn new(b: &[Edge]) -> Self {
+        EdgeCover(cover_map(b))
+    }
+    /// The parts of `e` lying on an edge of the cover, in `e`'s direction.
+    pub fn and(&self, e: &Edge) -> Vec<Edge> {
+        match line_span(e) {
+            Some((k, span, fwd)) => match self.0.get(&k) {
+                Some(c) => emit(k, &intersect_1d(span, c), fwd),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
         }
     }
-    out
+    /// The parts of `e` on no edge of the cover, in `e`'s direction.
+    pub fn not(&self, e: &Edge) -> Vec<Edge> {
+        match line_span(e) {
+            Some((k, span, fwd)) => {
+                let spans = match self.0.get(&k) {
+                    Some(c) => difference_1d(span, c),
+                    None => vec![span],
+                };
+                emit(k, &spans, fwd)
+            }
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Parts of `a` that lie on (are collinear-overlapping with) an edge of `b`.
+pub fn edges_and(a: &[Edge], b: &[Edge]) -> Vec<Edge> {
+    let cov = EdgeCover::new(b);
+    a.iter().flat_map(|e| cov.and(e)).collect()
 }
 
 /// Parts of `a` that do **not** lie on any edge of `b`.
 pub fn edges_not(a: &[Edge], b: &[Edge]) -> Vec<Edge> {
-    let cov = cover_map(b);
-    let mut out = Vec::new();
-    for e in a {
-        if let Some((k, span, fwd)) = line_span(e) {
-            let spans = match cov.get(&k) {
-                Some(c) => difference_1d(span, c),
-                None => vec![span],
-            };
-            out.extend(emit(k, &spans, fwd));
-        }
-    }
-    out
+    let cov = EdgeCover::new(b);
+    a.iter().flat_map(|e| cov.not(e)).collect()
 }
 
 // ---- edge separation --------------------------------------------------------
@@ -285,6 +301,24 @@ mod tests {
     use super::*;
     use crate::contour::trace_contours;
     use crate::geom::Rect;
+
+    // A cover built once answers per edge what edges_and / edges_not answer for the batch:
+    // overlapping spans merged per line, either direction, a perpendicular edge untouched.
+    #[test]
+    fn a_cover_answers_per_edge_as_the_batch_does() {
+        let e = |a: (i32, i32), b: (i32, i32)| Edge { a, b };
+        let b = [e((0, 0), (10, 0)), e((8, 0), (20, 0)), e((30, 0), (40, 0)), e((5, 5), (5, 15))];
+        let a = [e((25, 0), (-5, 0)), e((5, 0), (5, 10)), e((35, 0), (50, 0)), e((0, 1), (9, 1))];
+        let cov = EdgeCover::new(&b);
+        let and: Vec<Edge> = a.iter().flat_map(|x| cov.and(x)).collect();
+        let not: Vec<Edge> = a.iter().flat_map(|x| cov.not(x)).collect();
+        assert_eq!(and, edges_and(&a, &b));
+        assert_eq!(not, edges_not(&a, &b));
+        assert_eq!(cov.and(&a[0]), vec![e((20, 0), (0, 0))], "merged span, kept in a's direction");
+        // the pieces come in ascending coordinate order along the line, whatever the direction
+        assert_eq!(cov.not(&a[0]), vec![e((0, 0), (-5, 0)), e((25, 0), (20, 0))]);
+        assert_eq!(cov.and(&a[1]), vec![e((5, 5), (5, 10))]);
+    }
 
     fn r(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
         Rect { x0, y0, x1, y1 }
